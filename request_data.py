@@ -59,4 +59,4 @@ def download_regional_era5_monthly(year="2021", output_dir="./era5_data"):
                 print(f"❌ {month_str}月 下载失败，错误信息: {e}")
 
 if __name__ == '__main__':
-    download_regional_era5_monthly(year="2021")
+    download_regional_era5_monthly(year="2020")

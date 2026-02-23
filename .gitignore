@@ -1,3 +1,5 @@
 *.npy
 *.nc
 *.DS_Store
+*.json
+*__pycache__

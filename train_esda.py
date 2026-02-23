@@ -23,6 +23,9 @@ SOURCE_REGION = "South_China"
 TARGET_REGIONS = ["East_China", "North_China"]
 MONTH_HOURS_2021 = [31 * 24, 28 * 24, 31 * 24, 30 * 24, 31 * 24, 30 * 24, 31 * 24, 31 * 24, 30 * 24, 31 * 24, 30 * 24, 31 * 24]
 BACKBONES = ["cnn", "lstm", "gru", "transformer"]
+LEGACY_VARIANTS = ["da", "meta", "esda"]
+V3_VARIANTS = ["baseline", "evt", "incontext", "evt_incontext"]
+ALL_VARIANTS = LEGACY_VARIANTS + V3_VARIANTS
 
 
 @dataclass
@@ -67,6 +70,15 @@ def parse_rain_thresholds(raw: str) -> list[float]:
 
 def threshold_key(value: float) -> str:
     return f"rain_{format(value, 'g').replace('.', 'p')}"
+
+
+def detect_tp_scale_to_mm(tp_values: np.ndarray) -> float:
+    """
+    自动判断 tp 单位是否为 m。
+    若 p99 < 1.0，通常是米，转换到 mm 需要乘 1000。
+    """
+    p99 = float(np.nanpercentile(tp_values, 99))
+    return 1000.0 if p99 < 1.0 else 1.0
 
 
 class FeatureNormalizer:
@@ -167,6 +179,74 @@ class RegionWindowDataset(Dataset):
         return torch.from_numpy(x).float(), torch.from_numpy(y).float(), torch.tensor(region_id, dtype=torch.long)
 
 
+class InContextRetriever:
+    def __init__(self, bank_x: torch.Tensor, bank_y: torch.Tensor, target_feature_idx: int):
+        # bank_x: [N, T, F], bank_y: [N, H]
+        self.bank_x = bank_x
+        self.bank_y = bank_y
+        self.target_feature_idx = target_feature_idx
+        self.bank_embed = F.normalize(bank_x.mean(dim=1), dim=1)
+
+    @classmethod
+    def from_dataset(
+        cls,
+        dataset: RegionWindowDataset,
+        target_feature_idx: int,
+        max_bank_size: int,
+        seed: int,
+    ):
+        rng = np.random.default_rng(seed)
+        n = len(dataset)
+        if n == 0:
+            raise RuntimeError("Context bank dataset is empty.")
+        select = min(max_bank_size, n)
+        if select < n:
+            chosen = rng.choice(n, size=select, replace=False)
+        else:
+            chosen = np.arange(n)
+
+        xs = []
+        ys = []
+        for idx in chosen:
+            x, y, _ = dataset[int(idx)]
+            xs.append(x)
+            ys.append(y)
+        bank_x = torch.stack(xs, dim=0)
+        bank_y = torch.stack(ys, dim=0)
+        return cls(bank_x=bank_x, bank_y=bank_y, target_feature_idx=target_feature_idx)
+
+    def to(self, device: torch.device):
+        self.bank_x = self.bank_x.to(device)
+        self.bank_y = self.bank_y.to(device)
+        self.bank_embed = self.bank_embed.to(device)
+        return self
+
+    def build_prompted_inputs(self, x_target: torch.Tensor, k: int) -> torch.Tensor:
+        # x_target: [B, T, F]
+        if k <= 0:
+            return x_target
+        k = min(k, self.bank_x.shape[0])
+        query = F.normalize(x_target.mean(dim=1), dim=1)
+        sim = query @ self.bank_embed.transpose(0, 1)
+        topk_idx = torch.topk(sim, k=k, dim=1).indices
+
+        bsz, _, num_feat = x_target.shape
+        horizon = self.bank_y.shape[1]
+        prompted = []
+        for i in range(bsz):
+            parts = []
+            for j in topk_idx[i]:
+                ctx_x = self.bank_x[j]
+                ctx_y = self.bank_y[j]
+                y_tokens = torch.zeros((horizon, num_feat), dtype=x_target.dtype, device=x_target.device)
+                y_tokens[:, self.target_feature_idx] = ctx_y
+                parts.append(ctx_x)
+                parts.append(y_tokens)
+            parts.append(x_target[i])
+            prompted.append(torch.cat(parts, dim=0))
+        return torch.stack(prompted, dim=0)
+
+
 class GradientReverseFn(Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, lambd: float):
@@ -192,6 +272,7 @@ class ESDARegressor(nn.Module):
         transformer_heads: int = 4,
         transformer_layers: int = 2,
         dropout: float = 0.1,
+        evt_xi_max: float = 0.3,
     ):
         super().__init__()
         if backbone not in BACKBONES:
@@ -201,6 +282,7 @@ class ESDARegressor(nn.Module):
 
         self.backbone = backbone
         self.hidden_dim = hidden_dim
+        self.evt_xi_max = evt_xi_max
 
         if backbone == "cnn":
             self.encoder = nn.Sequential(
@@ -235,6 +317,11 @@ class ESDARegressor(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, horizon),
+        )
+        self.evt_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, horizon * 3),
         )
         self.domain_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
@@ -283,6 +370,14 @@ class ESDARegressor(nn.Module):
             h_dom = grad_reverse(h_dom, grl_lambda)
         dom_logits = self.domain_head(h_dom)
         return pred, dom_logits
+
+    def forward_evt(self, x: torch.Tensor):
+        h_reg, _ = self._encode(x)
+        raw = self.evt_head(h_reg).view(h_reg.shape[0], -1, 3)
+        rain_logit = raw[:, :, 0]
+        pos_mu = raw[:, :, 1]
+        pos_sigma = F.softplus(raw[:, :, 2]) + 1e-4
+        return rain_logit, pos_mu, pos_sigma
 
 
 def domain_adv_loss(dom_src: torch.Tensor, dom_tgt: torch.Tensor) -> torch.Tensor:
@@ -361,6 +456,34 @@ def compute_meta_weights(
     return weights.detach()
 
 
+def zi_two_stage_loss(
+    y: torch.Tensor,
+    rain_logit: torch.Tensor,
+    pos_mu: torch.Tensor,
+    pos_sigma: torch.Tensor,
+    rain_threshold_norm: float,
+    bce_weight: float = 1.0,
+    pos_weight: float = 1.0,
+) -> torch.Tensor:
+    """
+    Zero-inflated two-stage objective:
+    1) Bernoulli event loss: rain / no-rain
+    2) Conditional Gaussian NLL for rainy samples only
+    y, rain_logit, pos_mu, pos_sigma: [B, H]
+    """
+    is_rain = (y > rain_threshold_norm).float()
+    bce = F.binary_cross_entropy_with_logits(rain_logit, is_rain)
+
+    # Gaussian NLL only on rainy positions
+    diff = (y - pos_mu) / pos_sigma
+    nll = 0.5 * diff * diff + torch.log(pos_sigma) + 0.5 * math.log(2.0 * math.pi)
+    mask = is_rain
+    denom = torch.clamp(mask.sum(), min=1.0)
+    pos_nll = torch.sum(nll * mask) / denom
+
+    return bce_weight * bce + pos_weight * pos_nll
+
+
 def maybe_iter_next(loader_iter, loader):
     try:
         batch = next(loader_iter)
@@ -427,6 +550,7 @@ def evaluate(
     normalizer: FeatureNormalizer,
     csi_thresholds: OrderedDict[str, float],
     csi_main_key: str,
+    tp_scale_to_mm: float = 1.0,
     region_names: list[str] | None = None,
 ) -> dict:
     model.eval()
@@ -459,8 +583,8 @@ def evaluate(
     true_arr = np.concatenate(trues, axis=0)
     rid_arr = np.concatenate(region_ids, axis=0)
 
-    pred_phys = normalizer.inverse_tp(pred_arr)
-    true_phys = normalizer.inverse_tp(true_arr)
+    pred_phys = normalizer.inverse_tp(pred_arr) * tp_scale_to_mm
+    true_phys = normalizer.inverse_tp(true_arr) * tp_scale_to_mm
     overall = compute_metric_bundle(pred_phys, true_phys, csi_thresholds=csi_thresholds, csi_main_key=csi_main_key)
 
     per_region = {}
@@ -478,6 +602,89 @@ def evaluate(
     return {**overall, "per_region": per_region}
 
 
+def evaluate_v3(
+    model: ESDARegressor,
+    loader: DataLoader,
+    device: torch.device,
+    normalizer: FeatureNormalizer,
+    csi_thresholds: OrderedDict[str, float],
+    csi_main_key: str,
+    tp_scale_to_mm: float,
+    use_evt: bool = False,
+    use_incontext: bool = False,
+    context_retriever: InContextRetriever | None = None,
+    context_k: int = 0,
+    rain_threshold_norm: float = 0.0,
+    region_names: list[str] | None = None,
+) -> dict:
+    model.eval()
+    preds = []
+    trues = []
+    region_ids = []
+
+    with torch.no_grad():
+        for x, y, rid in loader:
+            x = x.to(device)
+            y = y.to(device)
+            if use_incontext:
+                if context_retriever is None:
+                    raise RuntimeError("use_incontext=True requires context_retriever")
+                x = context_retriever.build_prompted_inputs(x, context_k)
+
+            if use_evt:
+                rain_logit, pos_mu, _ = model.forward_evt(x)
+                rain_prob = torch.sigmoid(rain_logit)
+                pos_mm = torch.from_numpy(normalizer.inverse_tp(pos_mu.detach().cpu().numpy())).to(x.device) * tp_scale_to_mm
+                pred_mm = rain_prob * pos_mm
+                true_mm = torch.from_numpy(normalizer.inverse_tp(y.detach().cpu().numpy())).to(x.device) * tp_scale_to_mm
+                pred = pred_mm
+                true = true_mm
+            else:
+                pred, _ = model(x, grl_lambda=0.0)
+                true = y
+
+            preds.append(pred.cpu().numpy())
+            trues.append(true.cpu().numpy())
+            region_ids.append(rid.cpu().numpy())
+
+    if not preds:
+        return {
+            "rmse": math.nan,
+            "mae": math.nan,
+            "tail_rmse": math.nan,
+            "csi": math.nan,
+            "acc": math.nan,
+            "tail_threshold": math.nan,
+            "csi_by_threshold": {},
+            "per_region": {},
+        }
+
+    pred_arr = np.concatenate(preds, axis=0)
+    true_arr = np.concatenate(trues, axis=0)
+    rid_arr = np.concatenate(region_ids, axis=0)
+
+    if use_evt:
+        pred_phys = pred_arr
+        true_phys = true_arr
+    else:
+        pred_phys = normalizer.inverse_tp(pred_arr) * tp_scale_to_mm
+        true_phys = normalizer.inverse_tp(true_arr) * tp_scale_to_mm
+    overall = compute_metric_bundle(pred_phys, true_phys, csi_thresholds=csi_thresholds, csi_main_key=csi_main_key)
+
+    per_region = {}
+    if region_names is not None:
+        for rid, name in enumerate(region_names):
+            mask = rid_arr == rid
+            if np.any(mask):
+                per_region[name] = compute_metric_bundle(
+                    pred_phys[mask],
+                    true_phys[mask],
+                    csi_thresholds=csi_thresholds,
+                    csi_main_key=csi_main_key,
+                )
+    return {**overall, "per_region": per_region}
+
+
 def build_device(prefer_mps: bool = True) -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -487,9 +694,9 @@ def build_device(prefer_mps: bool = True) -> torch.device:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train baseline/DA/Meta/ESDA on station-level ERA5 matrices.")
+    parser = argparse.ArgumentParser(description="Train weather paradigms on station-level ERA5 matrices.")
     parser.add_argument("--data-dir", type=str, default="./processed_data")
-    parser.add_argument("--variant", type=str, default="esda", choices=["baseline", "da", "meta", "esda"])
+    parser.add_argument("--variant", type=str, default="evt_incontext", choices=ALL_VARIANTS)
     parser.add_argument("--backbone", type=str, default="gru", choices=BACKBONES)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -506,7 +713,14 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--csi-main-key", type=str, default="p95_train")
-    parser.add_argument("--csi-rain-thresholds", type=str, default="0.1,1,5,10")
+    parser.add_argument("--csi-rain-thresholds", type=str, default="0.1,1,5,10,20")
+    parser.add_argument("--few-shot-samples", type=int, default=4096)
+    parser.add_argument("--context-k", type=int, default=2)
+    parser.add_argument("--context-bank-size", type=int, default=1024)
+    parser.add_argument("--evt-xi-max", type=float, default=0.3)
+    parser.add_argument("--rain-event-mm", type=float, default=0.1)
+    parser.add_argument("--zi-bce-weight", type=float, default=1.0)
+    parser.add_argument("--zi-pos-weight", type=float, default=1.0)
     parser.add_argument("--quick", action="store_true", help="Small-sample sanity run for local verification.")
     parser.add_argument("--save-json", type=str, default="./processed_data/train_metrics.json")
     return parser.parse_args()
@@ -538,22 +752,30 @@ def main():
     source = normalizer.transform(source_raw)
     targets = [normalizer.transform(arr) for arr in targets_raw]
 
-    train_tp_norm = source[:, splits.train[0] : splits.train[1], TP_INDEX].reshape(-1)
-    extreme_threshold = float(np.percentile(train_tp_norm, 95))
+    # 统一 tp 到毫米单位做阈值与 CSI 评估
+    target_train_tp_raw = np.concatenate(
+        [arr[:, splits.train[0] : splits.train[1], TP_INDEX] for arr in targets_raw],
+        axis=0,
+    ).reshape(-1)
+    tp_scale_to_mm = detect_tp_scale_to_mm(target_train_tp_raw)
+    train_tp_phys_mm = np.clip(target_train_tp_raw, 0.0, None) * tp_scale_to_mm
+    rain_event_raw = args.rain_event_mm / tp_scale_to_mm
+    rain_threshold_norm = float((np.log1p(rain_event_raw) - normalizer.mean[TP_INDEX]) / normalizer.std[TP_INDEX])
 
-    train_tp_phys = np.clip(source_raw[:, splits.train[0] : splits.train[1], TP_INDEX].reshape(-1), 0.0, None)
     csi_thresholds = OrderedDict()
-    csi_thresholds["p90_train"] = float(np.percentile(train_tp_phys, 90))
-    csi_thresholds["p95_train"] = float(np.percentile(train_tp_phys, 95))
+    csi_thresholds["p90_train"] = float(np.percentile(train_tp_phys_mm, 90))
+    csi_thresholds["p95_train"] = float(np.percentile(train_tp_phys_mm, 95))
     for value in parse_rain_thresholds(args.csi_rain_thresholds):
         csi_thresholds[threshold_key(value)] = float(value)
     if args.csi_main_key not in csi_thresholds:
         raise ValueError(f"--csi-main-key={args.csi_main_key} not found in thresholds {list(csi_thresholds.keys())}")
 
-    max_train = 4096 if args.quick else None
-    max_meta = 1024 if args.quick else None
-    max_target = 4096 if args.quick else None
     max_test = 2048 if args.quick else None
+    max_source = 4096 if args.quick else None
+    max_meta = 1024 if args.quick else None
+    max_target_unlabeled = 4096 if args.quick else None
+    few_shot_samples = min(args.few_shot_samples, 2048) if args.quick else args.few_shot_samples
+    context_bank_size = min(args.context_bank_size, 512) if args.quick else args.context_bank_size
 
     src_train_ds = RegionWindowDataset(
         arrays=[source],
@@ -563,7 +785,7 @@ def main():
         target_index=TP_INDEX,
         stride=args.stride,
         with_labels=True,
-        max_samples=max_train,
+        max_samples=max_source,
         seed=args.seed,
     )
     src_meta_ds = RegionWindowDataset(
@@ -574,11 +796,11 @@ def main():
         target_index=TP_INDEX,
         stride=args.stride,
         with_labels=True,
-        extreme_threshold=extreme_threshold,
+        extreme_threshold=float(np.percentile(source[:, splits.train[0] : splits.train[1], TP_INDEX].reshape(-1), 95)),
         max_samples=max_meta,
         seed=args.seed,
     )
-    tgt_train_ds = RegionWindowDataset(
+    tgt_train_unlabeled_ds = RegionWindowDataset(
         arrays=targets,
         time_range=splits.train,
         input_len=args.input_len,
@@ -586,7 +808,18 @@ def main():
         target_index=TP_INDEX,
         stride=args.stride,
         with_labels=False,
-        max_samples=max_target,
+        max_samples=max_target_unlabeled,
+        seed=args.seed,
+    )
+    tgt_train_labeled_ds = RegionWindowDataset(
+        arrays=targets,
+        time_range=splits.train,
+        input_len=args.input_len,
+        horizon=args.horizon,
+        target_index=TP_INDEX,
+        stride=args.stride,
+        with_labels=True,
+        max_samples=few_shot_samples,
         seed=args.seed,
     )
     tgt_test_ds = RegionWindowDataset(
@@ -601,15 +834,8 @@ def main():
         seed=args.seed,
     )
 
-    if len(src_train_ds) == 0 or len(tgt_train_ds) == 0 or len(tgt_test_ds) == 0:
-        raise RuntimeError("One or more datasets are empty. Check split windows and input/horizon settings.")
-    if args.variant in {"meta", "esda"} and len(src_meta_ds) == 0:
-        raise RuntimeError("Meta dataset is empty. Lower threshold or change split.")
-
-    src_train_loader = DataLoader(src_train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=True)
-    src_meta_loader = DataLoader(src_meta_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=False)
-    tgt_train_loader = DataLoader(tgt_train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=False)
-    tgt_test_loader = DataLoader(tgt_test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    if len(tgt_test_ds) == 0:
+        raise RuntimeError("Target test set is empty. Check split windows and input/horizon settings.")
 
     model = ESDARegressor(
         in_features=len(FEATURES),
@@ -619,16 +845,21 @@ def main():
         transformer_heads=args.transformer_heads,
         transformer_layers=args.transformer_layers,
         dropout=args.dropout,
+        evt_xi_max=args.evt_xi_max,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     history = {
         "config": vars(args),
         "device": str(device),
+        "tp_scale_to_mm": tp_scale_to_mm,
+        "rain_event_mm": args.rain_event_mm,
+        "rain_threshold_norm": rain_threshold_norm,
         "dataset_sizes": {
             "src_train": len(src_train_ds),
             "src_meta": len(src_meta_ds),
-            "tgt_train": len(tgt_train_ds),
+            "tgt_train_unlabeled": len(tgt_train_unlabeled_ds),
+            "tgt_train_labeled": len(tgt_train_labeled_ds),
             "tgt_test": len(tgt_test_ds),
         },
         "csi_thresholds": csi_thresholds,
@@ -637,59 +868,66 @@ def main():
 
     print(
         f"[Data] src_train={len(src_train_ds)} src_meta={len(src_meta_ds)} "
-        f"tgt_train={len(tgt_train_ds)} tgt_test={len(tgt_test_ds)} input_len={args.input_len}"
+        f"tgt_train_unlabeled={len(tgt_train_unlabeled_ds)} tgt_train_labeled={len(tgt_train_labeled_ds)} "
+        f"tgt_test={len(tgt_test_ds)} input_len={args.input_len} tp_scale={tp_scale_to_mm}"
     )
 
-    needs_target = args.variant in {"da", "esda"}
-    needs_meta = args.variant in {"meta", "esda"}
+    if args.variant in LEGACY_VARIANTS:
+        if len(src_train_ds) == 0 or len(tgt_train_unlabeled_ds) == 0:
+            raise RuntimeError("Legacy variants require non-empty source/target-unlabeled training sets.")
+        if args.variant in {"meta", "esda"} and len(src_meta_ds) == 0:
+            raise RuntimeError("Meta dataset is empty for legacy meta/esda.")
 
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        src_iter = iter(src_train_loader)
-        tgt_iter = iter(tgt_train_loader) if needs_target else None
-        meta_iter = iter(src_meta_loader) if needs_meta else None
+        src_train_loader = DataLoader(src_train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=True)
+        src_meta_loader = DataLoader(src_meta_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=False)
+        tgt_train_loader = DataLoader(tgt_train_unlabeled_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=False)
+        tgt_test_loader = DataLoader(tgt_test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
-        step_losses = []
-        num_steps = min(len(src_train_loader), len(tgt_train_loader)) if needs_target else len(src_train_loader)
+        needs_target = args.variant in {"da", "esda"}
+        needs_meta = args.variant in {"meta", "esda"}
 
-        for _ in range(num_steps):
-            (x_src, y_src, _), src_iter = maybe_iter_next(src_iter, src_train_loader)
-            x_src = x_src.to(device)
-            y_src = y_src.to(device)
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            src_iter = iter(src_train_loader)
+            tgt_iter = iter(tgt_train_loader) if needs_target else None
+            meta_iter = iter(src_meta_loader) if needs_meta else None
 
-            x_tgt = None
-            if needs_target:
-                (x_tgt, _, _), tgt_iter = maybe_iter_next(tgt_iter, tgt_train_loader)
-                x_tgt = x_tgt.to(device)
+            step_losses = []
+            num_steps = min(len(src_train_loader), len(tgt_train_loader)) if needs_target else len(src_train_loader)
+            for _ in range(num_steps):
+                (x_src, y_src, _), src_iter = maybe_iter_next(src_iter, src_train_loader)
+                x_src = x_src.to(device)
+                y_src = y_src.to(device)
+                x_tgt = None
+                if needs_target:
+                    (x_tgt, _, _), tgt_iter = maybe_iter_next(tgt_iter, tgt_train_loader)
+                    x_tgt = x_tgt.to(device)
 
-            optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
+                pred_src, dom_src = model(x_src, grl_lambda=1.0)
+                src_loss_vec = F.mse_loss(pred_src, y_src, reduction="none").mean(dim=1)
+                src_loss = src_loss_vec.mean()
 
-            pred_src, dom_src = model(x_src, grl_lambda=1.0)
-            src_loss_vec = F.mse_loss(pred_src, y_src, reduction="none").mean(dim=1)
-            src_loss = src_loss_vec.mean()
-
-            if args.variant == "baseline":
-                total_loss = src_loss
-            elif args.variant == "meta":
-                (x_meta, y_meta, _), meta_iter = maybe_iter_next(meta_iter, src_meta_loader)
-                x_meta = x_meta.to(device)
-                y_meta = y_meta.to(device)
-                weights = compute_meta_weights(
-                    model=model,
-                    x_src=x_src,
-                    y_src=y_src,
-                    x_meta=x_meta,
-                    y_meta=y_meta,
-                    inner_lr=args.meta_inner_lr,
-                    use_adv=False,
-                )
-                total_loss = torch.sum(weights * src_loss_vec)
-            else:
-                _, dom_tgt = model(x_tgt, grl_lambda=1.0)
-                adv_loss = domain_adv_loss(dom_src, dom_tgt)
-                if args.variant == "da":
-                    total_loss = src_loss + args.lambda_adv * adv_loss
-                else:
+                if args.variant == "meta":
+                    (x_meta, y_meta, _), meta_iter = maybe_iter_next(meta_iter, src_meta_loader)
+                    x_meta = x_meta.to(device)
+                    y_meta = y_meta.to(device)
+                    weights = compute_meta_weights(
+                        model=model,
+                        x_src=x_src,
+                        y_src=y_src,
+                        x_meta=x_meta,
+                        y_meta=y_meta,
+                        inner_lr=args.meta_inner_lr,
+                        use_adv=False,
+                    )
+                    total_loss = torch.sum(weights * src_loss_vec)
+                elif args.variant == "da":
+                    _, dom_tgt = model(x_tgt, grl_lambda=1.0)
+                    total_loss = src_loss + args.lambda_adv * domain_adv_loss(dom_src, dom_tgt)
+                else:  # legacy esda
+                    _, dom_tgt = model(x_tgt, grl_lambda=1.0)
+                    adv_loss = domain_adv_loss(dom_src, dom_tgt)
                     (x_meta, y_meta, _), meta_iter = maybe_iter_next(meta_iter, src_meta_loader)
                     x_meta = x_meta.to(device)
                     y_meta = y_meta.to(device)
@@ -706,35 +944,105 @@ def main():
                     )
                     total_loss = torch.sum(weights * src_loss_vec) + args.lambda_adv * adv_loss
 
-            total_loss.backward()
-            optimizer.step()
-            step_losses.append(float(total_loss.detach().cpu().item()))
+                total_loss.backward()
+                optimizer.step()
+                step_losses.append(float(total_loss.detach().cpu().item()))
 
-        eval_metrics = evaluate(
-            model=model,
-            loader=tgt_test_loader,
-            device=device,
-            normalizer=normalizer,
-            csi_thresholds=csi_thresholds,
-            csi_main_key=args.csi_main_key,
-            region_names=TARGET_REGIONS,
-        )
-        epoch_log = {"epoch": epoch, "train_loss": float(np.mean(step_losses)), **eval_metrics}
-        history["epochs"].append(epoch_log)
+            eval_metrics = evaluate(
+                model=model,
+                loader=tgt_test_loader,
+                device=device,
+                normalizer=normalizer,
+                csi_thresholds=csi_thresholds,
+                csi_main_key=args.csi_main_key,
+                tp_scale_to_mm=tp_scale_to_mm,
+                region_names=TARGET_REGIONS,
+            )
+            epoch_log = {"epoch": epoch, "train_loss": float(np.mean(step_losses)), **eval_metrics}
+            history["epochs"].append(epoch_log)
+            print(
+                f"[Epoch {epoch:02d}] loss={epoch_log['train_loss']:.4f} rmse={epoch_log['rmse']:.4f} "
+                f"tail_rmse={epoch_log['tail_rmse']:.4f} csi({args.csi_main_key})={epoch_log['csi']:.4f}"
+            )
+    else:
+        # V3 few-shot paradigms: baseline / evt / incontext / evt_incontext
+        if len(tgt_train_labeled_ds) == 0:
+            raise RuntimeError("V3 variants require non-empty few-shot labeled target training set.")
+        if args.variant in {"incontext", "evt_incontext"} and len(src_train_ds) == 0:
+            raise RuntimeError("In-context variants require non-empty source context set.")
 
-        region_text = []
-        for region_name, metrics in eval_metrics.get("per_region", {}).items():
-            region_text.append(f"{region_name}:rmse={metrics['rmse']:.4f}/csi={metrics['csi']:.4f}")
-        region_summary = " | ".join(region_text)
-        print(
-            f"[Epoch {epoch:02d}] "
-            f"loss={epoch_log['train_loss']:.4f} "
-            f"rmse={epoch_log['rmse']:.4f} "
-            f"tail_rmse={epoch_log['tail_rmse']:.4f} "
-            f"csi({args.csi_main_key})={epoch_log['csi']:.4f} "
-            f"acc={epoch_log['acc']:.4f} "
-            f"{region_summary}"
+        drop_last = len(tgt_train_labeled_ds) >= args.batch_size
+        tgt_train_loader = DataLoader(
+            tgt_train_labeled_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            drop_last=drop_last,
         )
+        tgt_test_loader = DataLoader(tgt_test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+
+        context_retriever = None
+        use_incontext = args.variant in {"incontext", "evt_incontext"}
+        use_evt = args.variant in {"evt", "evt_incontext"}
+        if use_incontext:
+            context_retriever = InContextRetriever.from_dataset(
+                dataset=src_train_ds,
+                target_feature_idx=TP_INDEX,
+                max_bank_size=context_bank_size,
+                seed=args.seed,
+            ).to(device)
+
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            step_losses = []
+            for x_tgt, y_tgt, _ in tgt_train_loader:
+                x_tgt = x_tgt.to(device)
+                y_tgt = y_tgt.to(device)
+                if use_incontext:
+                    x_input = context_retriever.build_prompted_inputs(x_tgt, args.context_k)
+                else:
+                    x_input = x_tgt
+
+                optimizer.zero_grad(set_to_none=True)
+                if use_evt:
+                    rain_logit, pos_mu, pos_sigma = model.forward_evt(x_input)
+                    loss = zi_two_stage_loss(
+                        y=y_tgt,
+                        rain_logit=rain_logit,
+                        pos_mu=pos_mu,
+                        pos_sigma=pos_sigma,
+                        rain_threshold_norm=rain_threshold_norm,
+                        bce_weight=args.zi_bce_weight,
+                        pos_weight=args.zi_pos_weight,
+                    )
+                else:
+                    pred, _ = model(x_input, grl_lambda=0.0)
+                    loss = F.mse_loss(pred, y_tgt)
+                loss.backward()
+                optimizer.step()
+                step_losses.append(float(loss.detach().cpu().item()))
+
+            eval_metrics = evaluate_v3(
+                model=model,
+                loader=tgt_test_loader,
+                device=device,
+                normalizer=normalizer,
+                csi_thresholds=csi_thresholds,
+                csi_main_key=args.csi_main_key,
+                tp_scale_to_mm=tp_scale_to_mm,
+                use_evt=use_evt,
+                use_incontext=use_incontext,
+                context_retriever=context_retriever,
+                context_k=args.context_k,
+                rain_threshold_norm=rain_threshold_norm,
+                region_names=TARGET_REGIONS,
+            )
+            epoch_log = {"epoch": epoch, "train_loss": float(np.mean(step_losses)), **eval_metrics}
+            history["epochs"].append(epoch_log)
+            print(
+                f"[Epoch {epoch:02d}] loss={epoch_log['train_loss']:.4f} rmse={epoch_log['rmse']:.4f} "
+                f"tail_rmse={epoch_log['tail_rmse']:.4f} csi({args.csi_main_key})={epoch_log['csi']:.4f}"
+            )
 
     save_path = Path(args.save_json)
     save_path.parent.mkdir(parents=True, exist_ok=True)

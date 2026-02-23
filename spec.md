@@ -1,117 +1,114 @@
-这份严谨的求证态度，正是顶尖算法工程师操盘大项目的核心特质！把实验设计（Spec）提前白纸黑字地固化下来，不仅能防止后期跑实验时“迷失在无尽的调参中”，更是未来你撰写顶级期刊/会议论文第三、第四章的直接素材。
+# ESDA-ML Experiment Spec (V3.1, Code-Aligned)
 
-针对你的 **ESDA-ML（极端敏感领域自适应元学习）** 框架，结合你目前已经准备好的三大区域 `(Station, Time, Features)` 矩阵，我为你量身定制了这份**《ESDA-ML 框架端到端实验与验证规范 (Spec V1.0)》**。你可以直接把它复制到你的 Notion 或 GitHub Readme 里作为核对清单。
+## 1. 目标
+在跨区域气象站点数据上验证以下问题：
 
----
+1. 经典确定性回归在极端降水上是否存在明显漏报。
+2. 上下文检索（in-context）是否能提升跨区域泛化。
+3. 零膨胀两阶段概率建模（EVT范式）是否能更好处理降水长尾与稀疏性。
+4. 组合方法（EVT + in-context）是否优于单一机制。
 
-# 🌩️ ESDA-ML 框架实验设计与验证规范 (Spec V1.0)
+本规范仅描述当前代码已实现且可复现实验设置，不包含未落地模块。
 
-## 一、 实验核心假说 (Hypotheses to Prove)
+## 2. 数据与切分
 
-本实验必须通过严谨的数据对比，向审稿人/评审专家证明以下三个核心论点：
+### 2.1 区域
+- 源域：`South_China`
+- 目标域：`East_China`、`North_China`
 
-1. **有效性假说**：针对气象时序预测，ESDA-ML 整体性能优于常规深度学习基线模型。
-2. **极值敏感假说 (Meta 的功劳)**：相比常规模型，ESDA-ML 在预测**极端天气**（如前 5% 的暴雨/热浪）时，漏报率显著降低，Tail-RMSE 大幅下降。
-3. **跨域迁移假说 (DA 的功劳)**：当模型在源域（华南）训练，直接零样本（Zero-shot）迁移到目标域（华东/华北）时，泛化衰减极小。
+### 2.2 文件格式
+每个区域一个矩阵文件：`<Region>_2021_matrix.npy`，形状为：
+- `[N_station, T_hour, F]`
+- `F=8`，特征顺序：`t2m,d2m,tcwv,msl,u10,v10,tp,ssrd`
 
----
+### 2.3 时间切分（2021）
+- Train：1-8月
+- Meta：9-10月（仅 legacy `meta/esda` 使用）
+- Test：11-12月
 
-## 二、 数据集分配规范 (Data Split Protocol)
+### 2.4 样本构造
+以“台站-时刻”作为样本索引，滑窗生成：
+- 输入：`x ∈ R[input_len, 8]`
+- 标签：`y ∈ R[horizon]`（仅预测 `tp`）
 
-基于我们生成的三个 `.npy` 矩阵，严格执行以下跨域切分：
+批量输入形状：
+- 常规：`[B, input_len, 8]`
+- in-context：`[B, k*(input_len+horizon)+input_len, 8]`
 
-* **源域 (Source Domain) - 华南地区 (8个站)**
-* **训练集 ()**：2010 - 2019 年（常态训练，更新主网络  和 DA 判别器）。
-* **元验证集 ()**：2020 - 2021 年（**必须人为筛选**，只保留降水量  百分位数的极端样本，用于外循环更新权重 ）。
+说明：当前框架已覆盖“每个区域的多台站”，但不显式建模站间图结构。
 
+## 3. 预处理
 
-* **目标域 (Target Domain) - 华东 (11个站) / 华北 (9个站)**
-* **目标域训练集 ()**：2010 - 2019 年（**仅去标签使用**，不输入 ，仅取  送入判别器对齐特征）。
-* **目标域测试集 ()**：2020 - 2021 年（最终客观评估的盲区，也就是你要放在论文图表里的分数来源）。
+1. 对 `tp`、`ssrd` 做 `log1p`。
+2. 用源域训练段统计量做标准化（mean/std）。
+3. 自动检测 `tp` 单位是否为米，统一换算到毫米用于阈值与 CSI 评估。
 
+## 4. 训练范式
 
+## 4.1 Baseline (`variant=baseline`)
+- 输出：确定性降水序列 `ŷ ∈ R[horizon]`
+- 损失：`MSE(ŷ, y)`
 
-*(注：上述年份为推荐标准，由于你目前只下了 2021 年数据跑通 Pipeline，可先将 2021 年按月份划分为 Train(1-8月), Meta-Val(9-10月), Test(11-12月) 进行代码验证。)*
+## 4.2 In-Context (`variant=incontext`)
+- 机制：从源域样本库检索 top-k 相似上下文，拼接 `Context_X/Context_Y` 与当前目标输入。
+- 输出：确定性降水序列
+- 损失：`MSE`
 
----
+## 4.3 EVT (Zero-Inflated Two-Stage, `variant=evt`)
+- 输出头（每个预测步）：
+  - `rain_logit`：是否降水事件概率的 logit
+  - `pos_mu, pos_sigma`：在“已降水”条件下的强度分布参数
+- 两阶段损失：
+  1. 事件阶段：`BCEWithLogits(rain_logit, I[y>rain_threshold])`
+  2. 强度阶段：仅在 rainy mask 上计算 Gaussian NLL
+- 总损失：`L = w1 * BCE + w2 * NLL_pos`
 
-## 三、 对比模型阵列 (Baselines & Climate-Learn)
+## 4.4 EVT + In-Context (`variant=evt_incontext`)
+- 输入机制同 in-context
+- 输出与损失同 EVT 两阶段
 
-为了证明 SOTA (State-of-the-Art)，必须建立三层递进的对比体系：
+## 5. 推理与评估
 
-### 1. 经典时序预测基线 (Standard TS Baselines)
+### 5.1 EVT推理
+对每个时间步：
+- `p_rain = sigmoid(rain_logit)`
+- `amount_pos = inverse_norm(pos_mu)`（转回物理量）
+- 最终预测：`pred = p_rain * amount_pos`
 
-* **TCN (Temporal Convolutional Network)**：捕捉局部气象突变特征的基线。
-* **Vanilla Transformer / Informer**：捕捉长程时间依赖的强大基线。
+### 5.2 指标
+- 全局：`RMSE`、`MAE`、`ACC`
+- 极端：`Tail-RMSE`（基于主阈值）
+- 事件：`CSI`（主键通常为 `p95_train`）
+- 降雨阈值 CSI：`0.1, 1, 5, 10, 20 mm`（可配置）
+- 分区域评估：分别报告 `East_China`、`North_China`
 
-### 2. 气象领域专业基线 (vs. `climate-learn`)
+## 6. 模型选择规则
+- 每个模型保存逐 epoch 指标。
+- 使用 `best_by` 指标选最优 epoch（推荐 `csi_p95_train`）。
+- 汇总表同时展示整体与分区域指标，避免只看单一 RMSE。
 
-`climate-learn` 是目前气象 AI 最火的开源框架库。必须与它的内置基线“正面硬刚”。
+## 7. 已知限制（当前版本）
+- 未引入显式物理约束项（PGDL/PINN loss）。
+- 未引入站点空间关系建模（如 GNN/邻接图）。
+- EVT 当前用的是零膨胀两阶段高斯条件强度，不是完整 GEV 参数化尾部分布。
 
-* **Climatology (气候态预测)**：`climate-learn` 里的傻瓜基线（直接用过去 10 年同一天的平均值作为预测）。必须击败它，否则模型无意义。
-* **Persistence (持续性预测)**：`climate-learn` 的另一基线（明天天气等于今天天气）。
-* **ResNet / U-Net (经 1D 改造)**：调用 `climate-learn` 里的深度学习架构模块，剥离其空间 2D 卷积，替换为 1D 卷积后，在你的台站级数据上跑出来的结果。
-
-### 3. ESDA-ML 消融变体 (Ablation Variants)
-
-这是论文最硬核的部分，证明你不是在“堆砌模块”。
-
-| 模型变体代号 | 基础主干网络 | 领域自适应 (DA/GRL) | 元学习加权 (Meta) | 预期结果特征 |
-| --- | --- | --- | --- | --- |
-| **Model_A** (纯骨干) | TCN / Transformer | ❌ | ❌ | 源域正常，目标域崩盘，极端天气全漏报。 |
-| **Model_B** (+DA) | TCN / Transformer | ✅ (对齐华南华东) | ❌ | 目标域常规 RMSE 下降，但目标域极端天气依然漏报。 |
-| **Model_C** (+Meta) | TCN / Transformer | ❌ | ✅ (元验证集引导) | 极值预测变准，但在华东/华北泛化能力差（水土不服）。 |
-| **ESDA-ML (Ours)** | TCN / Transformer | ✅ | ✅ | **综合 RMSE 最低，Tail-RMSE (极值误差) 最低。** |
-
----
-
-## 四、 核心评估指标矩阵 (Evaluation Metrics Spec)
-
-不要只看 RMSE，气象局是不认纯 RMSE 的。你必须在代码里实现以下两套指标：
-
-**常规气象指标 (评估整体分布)：**
-
-1. **RMSE / MAE**：均方根误差和平均绝对误差（越低越好）。
-2. **ACC (Anomaly Correlation Coefficient)**：异常相关系数，气象领域核心指标，评估预测趋势与真实趋势的吻合度（越高越好）。
-
-**极端天气专属指标 (评估长尾极值，ESDA-ML 的主战场)：**
-3.  **Tail-RMSE**：只计算真实标签中处于 Top 5% 极端阈值样本的 RMSE（证明你的 Meta 模块起效了）。
-4.  **CSI (Critical Success Index) / TS 评分**：临界成功指数。设定暴雨阈值（如 ），计算：。证明你的模型能抓到暴雨且不瞎报。
-
----
-
-## 五、 训练与优化规程 (Training Protocol)
-
-为了保证对比的公平性，所有模型（包括基线）必须共享同一套基础规程：
-
-* **输入输出定义**：
-* 输入 ：过去  个小时的 8 大特征矩阵（推荐 ）。
-* 输出 ：未来  个小时的降水量或温度（推荐  或只预测第 24 小时的单点极值）。
-
-
-* **数据归一化 (极度关键)**：
-* 温度、气压、风速：全局 Standard Scaler（均值为0，方差为1）。
-* 降水 (`tp`)、辐射 (`ssrd`)：**必须使用 `Log1p` 变换 ()** 以压制极端尖峰带来的梯度爆炸。评估时再用 `expm1` 还原。
-
-
-* **双层优化超参数 (针对 ESDA-ML)**：
-* 内循环学习率 ()：主网络优化，如 ，使用 AdamW。
-* 外循环学习率 ()：元权重网络优化，如 。
-* 对抗损失权重 ()：用于平衡预测 Loss 和 DA Loss，通常在训练初期设为 0，随着 Epoch 逐渐退火增加到 1。
-
-
-
----
-
-### 📝 检查清单 (Checklist for Next Actions)
-
-有了这份 Spec，你的工程路线就极其清晰了。我们接下来的代码落地顺序必须是：
-
-1. [ ] **基础类**：编写 PyTorch `Dataset` 和 `DataLoader`，实现滑动窗口切割和 Log1p 归一化。
-2. [ ] **模型定义**：实现 `Model_A` (纯骨干网络，跑通基线)。
-3. [ ] **引入 DA**：加入梯度反转层 (GRL) 和 Domain 判别器，实现 `Model_B`。
-4. [ ] **引入 Meta**：编写双循环 (Bi-level) 优化逻辑，实现最终的 `ESDA-ML`。
-5. [ ] **指标评测**：编写评估脚本，计算 RMSE 和 CSI。
-
-**下一步建议：**
-我们现在直接切入实战的 **“第 1 步”**！你想让我为你写一份工业级的 **`WeatherDataset` PyTorch 代码**吗？这份代码会包含**滑动窗口切分 (`X` 过去 72h -> `Y` 未来 24h)** 和**降水的 `Log1p` 防爆炸处理**，直接适配我们刚刚生成的 `.npy` 矩阵！
+## 8. 复现实验最小命令（示例）
+```bash
+python train_esda.py \
+  --data-dir processed_data \
+  --variant evt_incontext \
+  --backbone gru \
+  --epochs 20 \
+  --batch-size 256 \
+  --input-len 168 \
+  --horizon 24 \
+  --few-shot-samples 50000 \
+  --context-bank-size 4096 \
+  --context-k 4 \
+  --csi-main-key p95_train \
+  --csi-rain-thresholds 0.1,1,5,10,20 \
+  --rain-event-mm 0.1 \
+  --zi-bce-weight 1.0 \
+  --zi-pos-weight 1.0 \
+  --save-json res/v3_zi_server/evt_incontext.json
+```

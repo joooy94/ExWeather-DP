@@ -36,8 +36,8 @@ FEATURES = ["t2m", "d2m", "tcwv", "msl", "u10", "v10", "tp", "ssrd"]
 TP_INDEX = FEATURES.index("tp")
 SSRD_INDEX = FEATURES.index("ssrd")
 N_FEATURES = len(FEATURES)
-SOURCE_REGION = "South_China"
-TARGET_REGIONS = ["East_China", "North_China"]
+DEFAULT_SOURCE_REGION = "South_China"
+DEFAULT_TARGET_REGIONS = ["East_China", "North_China"]
 MONTH_HOURS_2021 = [31*24, 28*24, 31*24, 30*24, 31*24, 30*24,
                     31*24, 31*24, 30*24, 31*24, 30*24, 31*24]
 BACKBONES = ["gru", "lstm", "transformer", "informer"]
@@ -81,6 +81,11 @@ def detect_tp_scale_to_mm(tp: np.ndarray) -> float:
 
 def threshold_key(v: float) -> str:
     return f"rain_{format(v, 'g').replace('.', 'p')}"
+
+
+def parse_region_list(s: str) -> list[str]:
+    regions = [x.strip() for x in s.split(",") if x.strip()]
+    return list(OrderedDict.fromkeys(regions))
 
 
 class FeatureNormalizer:
@@ -434,7 +439,7 @@ class CrossAttentionFusion(nn.Module):
     using multi-head cross-attention + FFN.
     """
 
-    def __init__(self, d_model, n_heads=4, dropout=0.1):
+    def __init__(self, d_model, n_heads=4, dropout=0.1, gated_residual=False):
         super().__init__()
         self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout,
                                           batch_first=True)
@@ -445,13 +450,20 @@ class CrossAttentionFusion(nn.Module):
             nn.Dropout(dropout),
         )
         self.norm2 = nn.LayerNorm(d_model)
+        self.gated_residual = gated_residual
+        self.gate = nn.Linear(d_model, d_model) if gated_residual else None
 
     def forward(self, query, context):
         """query: [B,1,H], context: [B,K,H] → [B,H]"""
         out, _ = self.attn(query, context, context)
         out = self.norm1(query + out)
         out = self.norm2(out + self.ffn(out))
-        return out.squeeze(1)
+        out = out.squeeze(1)
+        if not self.gated_residual:
+            return out
+        base = query.squeeze(1)
+        g = torch.sigmoid(self.gate(base))
+        return g * out + (1.0 - g) * base
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -465,9 +477,9 @@ class BackboneGRU(nn.Module):
                           batch_first=True)
         self.out_dim = hidden
 
-    def forward(self, x):
+    def forward(self, x, return_sequence: bool = False):
         out, _ = self.rnn(x)
-        return out[:, -1, :]
+        return out if return_sequence else out[:, -1, :]
 
 
 class BackboneLSTM(nn.Module):
@@ -477,9 +489,9 @@ class BackboneLSTM(nn.Module):
                            batch_first=True)
         self.out_dim = hidden
 
-    def forward(self, x):
+    def forward(self, x, return_sequence: bool = False):
         out, _ = self.rnn(x)
-        return out[:, -1, :]
+        return out if return_sequence else out[:, -1, :]
 
 
 class BackboneTransformer(nn.Module):
@@ -503,10 +515,10 @@ class BackboneTransformer(nn.Module):
         pe[:, 1::2] = torch.cos(pos * div)
         self.register_buffer("pe", pe.unsqueeze(0))
 
-    def forward(self, x):
+    def forward(self, x, return_sequence: bool = False):
         z = self.proj(x) + self.pe[:, :x.shape[1], :]
         out = self.encoder(z)
-        return out[:, -1, :]
+        return out if return_sequence else out[:, -1, :]
 
 
 class ProbSparseAttention(nn.Module):
@@ -615,13 +627,13 @@ class BackboneInformer(nn.Module):
         pe[:, 1::2] = torch.cos(pos * div)
         self.register_buffer("pe", pe.unsqueeze(0))
 
-    def forward(self, x):
+    def forward(self, x, return_sequence: bool = False):
         z = self.proj(x) + self.pe[:, :x.shape[1], :]
         for i, layer in enumerate(self.layers):
             z = layer(z)
             if i < len(self.distil_convs):
                 z = self.distil_convs[i](z.transpose(1, 2)).transpose(1, 2)
-        return z[:, -1, :]
+        return z if return_sequence else z[:, -1, :]
 
 
 def build_backbone(name: str, in_f: int, hidden: int, dropout: float,
@@ -655,6 +667,7 @@ class ESDPModel(nn.Module):
     def __init__(self, backbone_name: str, in_features: int, hidden_dim: int,
                  horizon: int, dropout: float = 0.1,
                  use_cross_attention: bool = False,
+                 m3_gated_residual: bool = False,
                  n_heads: int = 4, n_layers: int = 2):
         super().__init__()
         self.encoder = build_backbone(backbone_name, in_features, hidden_dim,
@@ -663,7 +676,9 @@ class ESDPModel(nn.Module):
 
         self.use_cross_attention = use_cross_attention
         if use_cross_attention:
-            self.cross_attn = CrossAttentionFusion(enc_dim, n_heads, dropout)
+            self.cross_attn = CrossAttentionFusion(
+                enc_dim, n_heads, dropout, gated_residual=m3_gated_residual
+            )
 
         self.head = nn.Sequential(
             nn.Linear(enc_dim, hidden_dim),
@@ -672,8 +687,8 @@ class ESDPModel(nn.Module):
             nn.Linear(hidden_dim, horizon),
         )
 
-    def encode(self, x):
-        return self.encoder(x)
+    def encode(self, x, return_sequence: bool = False):
+        return self.encoder(x, return_sequence=return_sequence)
 
     def forward(self, x, context_h=None):
         h = self.encode(x)
@@ -765,6 +780,183 @@ def evaluate_model(model, loader, device, normalizer, thresholds, main_key,
             if m.any():
                 per_region[name] = compute_metrics(pa[m], ta[m], thresholds, main_key)
     return {**overall, "per_region": per_region}
+
+
+@torch.no_grad()
+def _build_context(model, x, use_m3=False, retriever=None, k=0):
+    if not (use_m3 and retriever and k > 0):
+        return None
+    cw = retriever.retrieve_topk(x, k)
+    B, K, T, F = cw.shape
+    ce = model.encode(cw.reshape(B * K, T, F)).reshape(B, K, -1)
+    return ce
+
+
+@torch.no_grad()
+def predict_mm_arrays(model, loader, device, normalizer, tp_scale_mm,
+                      use_m3=False, retriever=None, k=0, max_batches: int | None = None):
+    model.eval()
+    ps, ts = [], []
+    for bi, (x, y, _) in enumerate(loader):
+        if max_batches is not None and bi >= max_batches:
+            break
+        x = x.to(device)
+        ctx = _build_context(model, x, use_m3, retriever, k)
+        p = model(x, ctx)
+        ps.append(p.cpu().numpy())
+        ts.append(y.numpy())
+    if not ps:
+        return None, None
+    pa = normalizer.inverse_tp(np.concatenate(ps)) * tp_scale_mm
+    ta = normalizer.inverse_tp(np.concatenate(ts)) * tp_scale_mm
+    return pa, ta
+
+
+def tp_mm_to_norm(v_mm: float, normalizer: FeatureNormalizer, tp_scale_mm: float) -> float:
+    raw = max(v_mm, 0.0) / max(tp_scale_mm, 1e-12)
+    logv = math.log1p(raw)
+    return float((logv - normalizer.mean[TP_INDEX]) / normalizer.std[TP_INDEX])
+
+
+def masked_grad_norm(model, x, target, mask, ctx=None):
+    if mask.sum().item() == 0:
+        return math.nan
+    pred = model(x, ctx)
+    loss = ((pred - target) ** 2)[mask].mean()
+    model.zero_grad(set_to_none=True)
+    loss.backward()
+    s = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            s += float(torch.sum(p.grad.detach() ** 2).item())
+    model.zero_grad(set_to_none=True)
+    return math.sqrt(max(s, 0.0))
+
+
+def temporal_attention_entropy(seq_h: torch.Tensor) -> float:
+    """Proxy attention entropy from final-state similarity over time."""
+    if seq_h.ndim != 3 or seq_h.shape[1] < 2:
+        return math.nan
+    B, _, H = seq_h.shape
+    q = seq_h[:, -1, :]
+    score = torch.matmul(seq_h, q.unsqueeze(-1)).squeeze(-1) / math.sqrt(max(H, 1))
+    alpha = torch.softmax(score, dim=1)
+    ent = -(alpha * torch.log(alpha + 1e-12)).sum(dim=1)
+    return float(ent.mean().item())
+
+
+def temporal_hidden_autocorr(seq_h: torch.Tensor, lags=(1, 3, 6, 12, 24)) -> float:
+    if seq_h.ndim != 3 or seq_h.shape[1] < 2:
+        return math.nan
+    B, L, _ = seq_h.shape
+    vals = []
+    for lag in lags:
+        if lag >= L:
+            continue
+        a = seq_h[:, :L - lag, :].reshape(-1)
+        b = seq_h[:, lag:, :].reshape(-1)
+        a = a - a.mean()
+        b = b - b.mean()
+        den = torch.sqrt((a * a).sum() * (b * b).sum())
+        if float(den.item()) > 0:
+            vals.append(float((a * b).sum().item() / den.item()))
+    if not vals:
+        return math.nan
+    return float(np.mean(vals))
+
+
+def compute_diagnostics_snapshot(
+    model,
+    backbone_name: str,
+    dl_src_val,
+    dl_tgt_val,
+    dl_tgt_diag,
+    device,
+    normalizer,
+    tp_scale_mm,
+    thresholds,
+    main_key,
+    use_m3=False,
+    retriever=None,
+    k=0,
+    max_batches: int | None = 20,
+):
+    was_training = model.training
+    model.eval()
+    out = {}
+
+    # M1: loss separation (extreme vs near-zero precipitation).
+    pred_t, true_t = predict_mm_arrays(
+        model, dl_tgt_val, device, normalizer, tp_scale_mm,
+        use_m3=use_m3, retriever=retriever, k=k, max_batches=max_batches
+    )
+    if pred_t is None:
+        out["m1_loss_ratio"] = math.nan
+        out["m2_domain_gap_csi"] = math.nan
+    else:
+        mth = thresholds[main_key]
+        zero_th = 0.1
+        ext_m = true_t >= mth
+        zero_m = true_t <= zero_th
+        ext_loss = float(np.mean((pred_t[ext_m] - true_t[ext_m]) ** 2)) if np.any(ext_m) else math.nan
+        zero_loss = float(np.mean((pred_t[zero_m] - true_t[zero_m]) ** 2)) if np.any(zero_m) else math.nan
+        out["m1_loss_ratio"] = (ext_loss / zero_loss) if (not math.isnan(ext_loss) and not math.isnan(zero_loss) and zero_loss > 0) else math.nan
+        tgt_met = compute_metrics(pred_t, true_t, thresholds, main_key)
+
+        pred_s, true_s = predict_mm_arrays(
+            model, dl_src_val, device, normalizer, tp_scale_mm,
+            use_m3=False, retriever=None, k=0, max_batches=max_batches
+        )
+        if pred_s is None:
+            out["m2_domain_gap_csi"] = math.nan
+        else:
+            src_met = compute_metrics(pred_s, true_s, thresholds, main_key)
+            out["m2_domain_gap_csi"] = float(src_met["csi"] - tgt_met["csi"])
+
+    # M1: gradient norm gap between extreme and near-zero classes.
+    try:
+        x_t, y_t, _ = next(iter(dl_tgt_diag))
+        x_t = x_t.to(device)
+        y_t = y_t.to(device)
+        ctx_t = _build_context(model, x_t, use_m3, retriever, k)
+        event_norm = tp_mm_to_norm(thresholds[main_key], normalizer, tp_scale_mm)
+        zero_norm = tp_mm_to_norm(0.0, normalizer, tp_scale_mm)
+        g_ext = masked_grad_norm(model, x_t, y_t, y_t >= event_norm, ctx_t)
+        g_zero = masked_grad_norm(model, x_t, y_t, y_t <= zero_norm, ctx_t)
+        out["m1_grad_gap"] = (g_ext - g_zero) if (not math.isnan(g_ext) and not math.isnan(g_zero)) else math.nan
+    except Exception:
+        out["m1_grad_gap"] = math.nan
+
+    # M2: representation-level MMD on source/target validation batches.
+    try:
+        x_sv, _, _ = next(iter(dl_src_val))
+        x_tv, _, _ = next(iter(dl_tgt_val))
+        x_sv = x_sv.to(device)
+        x_tv = x_tv.to(device)
+        h_s = model.encode(x_sv)
+        h_t = model.encode(x_tv)
+        out["m2_mmd"] = float(DomainAlignmentLoss()(h_s, h_t).item())
+    except Exception:
+        out["m2_mmd"] = math.nan
+
+    # M3: architecture-specific context utilization diagnostics.
+    try:
+        x_d, _, _ = next(iter(dl_tgt_diag))
+        x_d = x_d.to(device)
+        seq_h = model.encode(x_d, return_sequence=True)
+        if backbone_name in {"transformer", "informer"}:
+            out["m3_attn_entropy"] = temporal_attention_entropy(seq_h)
+            out["m3_hidden_autocorr"] = math.nan
+        else:
+            out["m3_attn_entropy"] = math.nan
+            out["m3_hidden_autocorr"] = temporal_hidden_autocorr(seq_h)
+    except Exception:
+        out["m3_attn_entropy"] = math.nan
+        out["m3_hidden_autocorr"] = math.nan
+
+    if was_training:
+        model.train()
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -869,7 +1061,13 @@ def train_epoch_with_alignment(model, src_loader, tgt_loader, optimizer,
 
 def parse_args():
     p = argparse.ArgumentParser(description="ESDP Framework")
-    p.add_argument("--data-dir", default="./processed_data")
+    p.add_argument("--data-dir", default="./data/processed_data")
+    p.add_argument("--source-region", default=DEFAULT_SOURCE_REGION)
+    p.add_argument(
+        "--target-regions",
+        default=",".join(DEFAULT_TARGET_REGIONS),
+        help="Comma-separated target regions, e.g. East_China,North_China",
+    )
     p.add_argument("--backbone", default="gru", choices=BACKBONES)
     p.add_argument("--modules", default="",
                    help="Comma-separated modules to enable: m1,m2,m3")
@@ -913,6 +1111,12 @@ def parse_args():
     # M3 params
     p.add_argument("--context-k", type=int, default=4)
     p.add_argument("--context-bank-size", type=int, default=4096)
+    p.add_argument("--m3-bank-region", choices=["source", "target"],
+                   default="source")
+    p.add_argument("--m3-gated-residual", action="store_true")
+    p.add_argument("--diagnostics-enable", action="store_true")
+    p.add_argument("--diagnostics-epochs", default="1,3,5,10,20")
+    p.add_argument("--diagnostics-max-batches", type=int, default=20)
 
     # Metrics
     p.add_argument("--csi-main-key", default="p95_train")
@@ -933,20 +1137,42 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available()
                           else "mps" if torch.backends.mps.is_available()
                           else "cpu")
+    source_region = args.source_region.strip()
+    target_regions = parse_region_list(args.target_regions)
+    if not source_region:
+        raise ValueError("source-region must be non-empty")
+    if not target_regions:
+        raise ValueError("target-regions must contain at least one region")
 
     modules = set(m.strip().lower() for m in args.modules.split(",") if m.strip())
     use_m1 = "m1" in modules
     use_m2 = "m2" in modules
     use_m3 = "m3" in modules
+    diag_epochs = {
+        int(x.strip()) for x in args.diagnostics_epochs.split(",")
+        if x.strip() and int(x.strip()) > 0
+    }
 
     print(f"[ESDP] backbone={args.backbone} device={device} "
           f"modules={modules or '(none=baseline)'}")
+    print(f"[Regions] source={source_region} targets={target_regions}")
+    if args.diagnostics_enable:
+        print(f"[Diag] enable=True epochs={sorted(diag_epochs)} "
+              f"max_batches={args.diagnostics_max_batches}")
 
     # ── data ─────────────────────────────────────────────────────────
     dd = Path(args.data_dir)
-    src_raw = np.load(dd / f"{SOURCE_REGION}_2021_matrix.npy").astype(np.float32)
-    tgt_raw = [np.load(dd / f"{r}_2021_matrix.npy").astype(np.float32)
-               for r in TARGET_REGIONS]
+    src_path = dd / f"{source_region}_2021_matrix.npy"
+    if not src_path.exists():
+        raise FileNotFoundError(f"Missing source file: {src_path}")
+    src_raw = np.load(src_path).astype(np.float32)
+
+    tgt_raw = []
+    for r in target_regions:
+        p = dd / f"{r}_2021_matrix.npy"
+        if not p.exists():
+            raise FileNotFoundError(f"Missing target file: {p}")
+        tgt_raw.append(np.load(p).astype(np.float32))
 
     splits = get_split_ranges()
     norm = FeatureNormalizer()
@@ -985,14 +1211,21 @@ def main():
     src_ds = RegionWindowDataset(
         [src], splits.train, args.input_len, args.horizon,
         max_samples=mx_src, seed=args.seed)
+    src_val_ds = RegionWindowDataset(
+        [src], splits.val, args.input_len, args.horizon,
+        max_samples=mx_test, seed=args.seed)
     tgt_ds = RegionWindowDataset(
         tgts, splits.train, args.input_len, args.horizon,
         max_samples=few_shot, seed=args.seed)
+    val_ds = RegionWindowDataset(
+        tgts, splits.val, args.input_len, args.horizon,
+        max_samples=mx_test, seed=args.seed)
     test_ds = RegionWindowDataset(
         tgts, splits.test, args.input_len, args.horizon,
         max_samples=mx_test, seed=args.seed)
 
-    print(f"[Data] src={len(src_ds)} tgt={len(tgt_ds)} test={len(test_ds)} "
+    print(f"[Data] src={len(src_ds)} src_val={len(src_val_ds)} "
+          f"tgt={len(tgt_ds)} val={len(val_ds)} test={len(test_ds)} "
           f"tp_scale={tp_mm}")
 
     # ── M1 setup ─────────────────────────────────────────────────────
@@ -1015,9 +1248,12 @@ def main():
     # ── M3 setup ─────────────────────────────────────────────────────
     retriever = None
     if use_m3:
+        bank_ds = src_ds if args.m3_bank_region == "source" else tgt_ds
         retriever = EventSignatureRetriever.from_dataset(
-            src_ds, ctx_bank, args.seed).to(device)
-        print(f"[M3] context_bank={min(ctx_bank, len(src_ds))} k={args.context_k}")
+            bank_ds, ctx_bank, args.seed).to(device)
+        print(f"[M3] bank={args.m3_bank_region} "
+              f"context_bank={min(ctx_bank, len(bank_ds))} "
+              f"k={args.context_k} gated={args.m3_gated_residual}")
 
     # ── model ────────────────────────────────────────────────────────
     model = ESDPModel(
@@ -1027,6 +1263,7 @@ def main():
         horizon=args.horizon,
         dropout=args.dropout,
         use_cross_attention=use_m3,
+        m3_gated_residual=args.m3_gated_residual,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
     ).to(device)
@@ -1042,13 +1279,17 @@ def main():
     history = {
         "config": vars(args),
         "device": str(device),
+        "regions": {"source": source_region, "targets": target_regions},
         "modules": sorted(modules),
         "tp_scale_to_mm": tp_mm,
         "csi_thresholds": csi_th,
-        "dataset_sizes": {"src": len(src_ds), "tgt": len(tgt_ds),
-                         "test": len(test_ds)},
+        "dataset_sizes": {"src": len(src_ds), "src_val": len(src_val_ds),
+                         "tgt": len(tgt_ds),
+                         "val": len(val_ds), "test": len(test_ds)},
         "stages": [],
     }
+    if args.diagnostics_enable:
+        history["diagnostics"] = []
     best_csi, best_log = -1.0, None
 
     # ── stage 1: source pretraining (if M2 enabled) ──────────────────
@@ -1058,8 +1299,8 @@ def main():
         dl_src = DataLoader(src_ds, args.batch_size, shuffle=True,
                             num_workers=args.num_workers,
                             drop_last=len(src_ds) >= args.batch_size)
-        dl_test = DataLoader(test_ds, args.batch_size, shuffle=False,
-                             num_workers=args.num_workers)
+        dl_val = DataLoader(val_ds, args.batch_size, shuffle=False,
+                            num_workers=args.num_workers)
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
         total_steps = len(dl_src) * args.pretrain_epochs
         sched = cosine_lr(opt, int(total_steps * args.warmup_ratio), total_steps)
@@ -1069,9 +1310,9 @@ def main():
             avg = train_epoch(model, dl_src, opt, sched, loss_fn, device,
                               args.max_grad_norm, ema)
             ema.apply(model)
-            met = evaluate_model(model, dl_test, device, norm, csi_th,
+            met = evaluate_model(model, dl_val, device, norm, csi_th,
                                  args.csi_main_key, tp_mm,
-                                 region_names=TARGET_REGIONS)
+                                 region_names=target_regions)
             ema.restore(model)
             log = {"stage": "pretrain", "epoch": ep, "loss": avg, **met}
             history["stages"].append(log)
@@ -1091,6 +1332,14 @@ def main():
         shuffle=(not use_sampler), sampler=sampler if use_sampler else None,
         num_workers=args.num_workers,
         drop_last=len(tgt_ds) >= args.batch_size)
+    dl_tgt_diag = DataLoader(
+        tgt_ds, args.batch_size,
+        shuffle=True, num_workers=args.num_workers,
+        drop_last=len(tgt_ds) >= args.batch_size)
+    dl_val = DataLoader(val_ds, args.batch_size, shuffle=False,
+                        num_workers=args.num_workers)
+    dl_src_val = DataLoader(src_val_ds, args.batch_size, shuffle=False,
+                            num_workers=args.num_workers)
     dl_test = DataLoader(test_ds, args.batch_size, shuffle=False,
                          num_workers=args.num_workers)
     # Source loader for M2 alignment
@@ -1137,10 +1386,30 @@ def main():
                               use_m3, retriever, args.context_k)
 
         ema.apply(model)
-        met = evaluate_model(model, dl_test, device, norm, csi_th,
+        met = evaluate_model(model, dl_val, device, norm, csi_th,
                              args.csi_main_key, tp_mm, use_m3, retriever,
-                             args.context_k, TARGET_REGIONS)
+                             args.context_k, target_regions)
         ema.restore(model)
+
+        diag_log = None
+        if args.diagnostics_enable and ep in diag_epochs:
+            diag_log = compute_diagnostics_snapshot(
+                model=model,
+                backbone_name=args.backbone,
+                dl_src_val=dl_src_val,
+                dl_tgt_val=dl_val,
+                dl_tgt_diag=dl_tgt_diag,
+                device=device,
+                normalizer=norm,
+                tp_scale_mm=tp_mm,
+                thresholds=csi_th,
+                main_key=args.csi_main_key,
+                use_m3=use_m3,
+                retriever=retriever,
+                k=args.context_k,
+                max_batches=args.diagnostics_max_batches,
+            )
+            history["diagnostics"].append({"stage": "finetune", "epoch": ep, **diag_log})
 
         log = {"stage": "finetune", "epoch": ep, "loss": avg,
                "phase": phase, **met}
@@ -1158,6 +1427,10 @@ def main():
         tag = f" [{phase}]" if unfreezer else ""
         print(f"  [FT {ep:02d}{tag}] loss={avg:.4f} "
               f"rmse={met['rmse']:.4f} csi={c:.4f}")
+        if diag_log is not None:
+            print(f"    [Diag] m1_ratio={diag_log.get('m1_loss_ratio', math.nan):.4f} "
+                  f"m2_gap={diag_log.get('m2_domain_gap_csi', math.nan):.4f} "
+                  f"m2_mmd={diag_log.get('m2_mmd', math.nan):.4f}")
         # Early stopping
         if patience_counter >= args.patience and ep > args.freeze_epochs + args.partial_epochs:
             print(f"  [Early stop] No CSI improvement for {args.patience} epochs")
@@ -1167,11 +1440,20 @@ def main():
     if best_state is not None:
         model.load_state_dict(best_state)
 
+    # ── final test (single report, no model selection) ──────────────
+    final_test = evaluate_model(
+        model, dl_test, device, norm, csi_th, args.csi_main_key,
+        tp_mm, use_m3, retriever, args.context_k, target_regions
+    )
+    history["final_test"] = final_test
+
     # ── summary ──────────────────────────────────────────────────────
     history["best"] = best_log
     if best_log:
         print(f"\n[Best] stage={best_log['stage']} ep={best_log['epoch']} "
               f"csi={best_log.get('csi', 0):.4f} rmse={best_log['rmse']:.4f}")
+    print(f"[Final-Test] csi={final_test.get('csi', math.nan):.4f} "
+          f"rmse={final_test.get('rmse', math.nan):.4f}")
 
     out = Path(args.save_json)
     out.parent.mkdir(parents=True, exist_ok=True)

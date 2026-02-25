@@ -31,9 +31,12 @@ def download_regional_era5_monthly(year="2021", output_dir="./era5_data"):
     for region_name, bounding_box in regions.items():
         print(f"\n================ 开始处理 {region_name} ================")
         
+        region_dir = os.path.join(output_dir, region_name)
+        os.makedirs(region_dir, exist_ok=True)
+        
         for month in range(1, 13):
             month_str = str(month).zfill(2)
-            output_file = os.path.join(output_dir, f"ERA5_{region_name}_{year}_{month_str}.nc")
+            output_file = os.path.join(region_dir, f"ERA5_{region_name}_{year}_{month_str}.nc")
             
             # 断点续传机制：如果这个月下好了，直接跳过
             if os.path.exists(output_file):

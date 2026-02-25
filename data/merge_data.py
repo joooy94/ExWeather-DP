@@ -55,6 +55,20 @@ STATIONS_CONFIG = {
         "徐州站": (34.2611, 117.1858), 
         "福州站": (26.0614, 119.3061), # 从华南收编
         "曹县站": (34.8483, 115.5803)  # 从华北收编
+    },
+    "Southwest_China": {
+        "成都站": (30.6667, 104.0167), "重庆站": (29.5630, 106.5946),
+        "昆明站": (25.0389, 102.7183), "贵阳站": (26.6500, 106.6333),
+        "拉萨站": (29.7000, 91.1333), "宜宾站": (28.8000, 104.6000),
+        "绵阳站": (31.4500, 104.7333), "大理站": (25.7000, 100.1833),
+        "遵义站": (27.7000, 106.8833), "林芝站": (29.6667, 94.3667)
+    },
+    "Northwest_China": {
+        "西安站": (34.3000, 108.9333), "兰州站": (36.0500, 103.8833),
+        "乌鲁木齐站": (43.7833, 87.6167), "西宁站": (36.6167, 101.7667),
+        "银川站": (38.4667, 106.2667), "宝鸡站": (34.3500, 107.3833),
+        "酒泉站": (39.7667, 98.4833), "喀什站": (39.4667, 75.9833),
+        "格尔木站": (36.4167, 94.9000), "哈密站": (42.8167, 93.5167)
     }
 }
 
@@ -141,7 +155,7 @@ def process_region(region_name, year="2021", data_dir="./era5_data", output_dir=
     print(f"\n🚀 开始处理 {region_name} ({year}年) | 包含 {num_stations} 个安全台站")
     
     # 1. 获取 12 个月的文件
-    file_pattern = os.path.join(data_dir, f"ERA5_{region_name}_{year}_*.nc")
+    file_pattern = os.path.join(data_dir, region_name, f"ERA5_{region_name}_{year}_*.nc")
     file_paths = sorted(glob.glob(file_pattern))
     
     if len(file_paths) != 12:
@@ -178,6 +192,6 @@ def process_region(region_name, year="2021", data_dir="./era5_data", output_dir=
     print(f"📐 形状: {final_matrix.shape} -> ({num_stations}个站, {final_matrix.shape[1]}小时, 8个特征)\n")
 
 if __name__ == '__main__':
-    # 一键跑通三大区域！
-    for region in ["South_China", "North_China", "East_China"]:
+    # 一键跑通五大区域！
+    for region in ["South_China", "North_China", "East_China", "Southwest_China", "Northwest_China"]:
         process_region(region, year="2021")
